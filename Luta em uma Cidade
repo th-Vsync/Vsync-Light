@@ -1,1 +1,445 @@
-script aqui
+--========================================================
+-- VSYNC | LUTA EM UMA CIDADE
+-- Combat: Auto Block + Auto Dodge
+-- Aether UI
+--========================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local LocalPlayer = Players.LocalPlayer
+
+local Lib = loadstring(game:HttpGet("https://raw.githubusercontent.com/jaylensotufffff/aether-ui-release-v1.00/main/library.lua"))()
+
+--========================================================
+-- CONFIGURACAO
+--========================================================
+
+local Config = {
+    MaxRange = 60,       -- 100% do slider de distancia = 60 studs
+    ScanInterval = 0.1,  -- intervalo da varredura (segundos)
+    BlockCooldown = 0.35,
+    DodgeCooldown = 0.9,
+    BlockHold = 0.25,    -- tempo que a tecla de block fica pressionada
+    DodgeSpeed = 45,
+    BlockKey = Enum.KeyCode.F,
+    DodgeKey = Enum.KeyCode.Q,
+}
+
+local State = {
+    AutoBlock = false,
+    AutoBlockChance = 100,
+    AutoBlockDistance = 100,
+    AutoDodge = false,
+    AutoDodgeChance = 100,
+    AutoDodgeDistance = 100,
+}
+
+--========================================================
+-- INTERFACE
+--========================================================
+
+local Window = Lib:CreateWindow({
+    Title = "Vsync",
+    Subtitle = "Luta em uma Cidade",
+    Icon = "zap",
+    Folder = "Vsync",
+    Version = "1.0.0",
+    ToggleKey = Enum.KeyCode.LeftAlt,
+    Accent = Color3.fromRGB(235, 235, 235),
+    EnvKey = "__VsyncLutaUI",
+})
+
+local Combat = Window:AddTab("Combat", "swords")
+
+local BlockBox = Combat:AddLeftGroupbox("Auto Block", {
+    Icon = "shield",
+})
+
+BlockBox:AddParagraph(
+    "Auto Block",
+    ("Bloqueia automaticamente quando um inimigo se aproxima. Distancia de ativacao de 100%% equivale a %d studs."):format(Config.MaxRange)
+)
+
+BlockBox:AddToggle("AutoBlockEnabled", {
+    Text = "Ativar Auto Block",
+    Default = false,
+    Callback = function(v)
+        State.AutoBlock = v
+    end,
+})
+
+BlockBox:AddSlider("AutoBlockChance", {
+    Text = "Chance de Ativacao",
+    Min = 0,
+    Max = 100,
+    Default = 100,
+    Suffix = "%",
+    Callback = function(v)
+        State.AutoBlockChance = v
+    end,
+})
+
+BlockBox:AddSlider("AutoBlockDistance", {
+    Text = "Distancia de Ativacao",
+    Min = 0,
+    Max = 100,
+    Default = 100,
+    Suffix = "%",
+    Callback = function(v)
+        State.AutoBlockDistance = v
+    end,
+})
+
+local DodgeBox = Combat:AddRightGroupbox("Auto Dodge", {
+    Icon = "wind",
+})
+
+DodgeBox:AddParagraph(
+    "Auto Dodge",
+    ("Esquiva automaticamente quando um inimigo se aproxima. Distancia de ativacao de 100%% equivale a %d studs."):format(Config.MaxRange)
+)
+
+DodgeBox:AddToggle("AutoDodgeEnabled", {
+    Text = "Ativar Auto Dodge",
+    Default = false,
+    Callback = function(v)
+        State.AutoDodge = v
+    end,
+})
+
+DodgeBox:AddSlider("AutoDodgeChance", {
+    Text = "Chance de Ativacao",
+    Min = 0,
+    Max = 100,
+    Default = 100,
+    Suffix = "%",
+    Callback = function(v)
+        State.AutoDodgeChance = v
+    end,
+})
+
+DodgeBox:AddSlider("AutoDodgeDistance", {
+    Text = "Distancia de Ativacao",
+    Min = 0,
+    Max = 100,
+    Default = 100,
+    Suffix = "%",
+    Callback = function(v)
+        State.AutoDodgeDistance = v
+    end,
+})
+
+--========================================================
+-- DETECCAO DE AMEACAS
+--========================================================
+
+local function getMyCharacter()
+    local char = LocalPlayer.Character
+    if not char then
+        return nil
+    end
+
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then
+        return nil
+    end
+
+    return char, root, hum
+end
+
+local function getThreats(range)
+    local threats = {}
+    local _, myRoot = getMyCharacter()
+    if not myRoot then
+        return threats
+    end
+
+    local myPos = myRoot.Position
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char = plr.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+            if root and hum and hum.Health > 0 then
+                local dist = (root.Position - myPos).Magnitude
+
+                if dist > 0 and dist <= range then
+                    local toMe = (myPos - root.Position).Unit
+                    local facingMe = root.CFrame.LookVector:Dot(toMe) > 0.35
+                    local approaching = root.AssemblyLinearVelocity:Dot(toMe) > 2
+                    local armed = char:FindFirstChildOfClass("Tool") ~= nil
+
+                    if facingMe or approaching or armed then
+                        threats[#threats + 1] = { player = plr, root = root, distance = dist }
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(threats, function(a, b)
+        return a.distance < b.distance
+    end)
+
+    return threats
+end
+
+--========================================================
+-- REMOTES / FERRAMENTAS / TECLAS
+--========================================================
+
+local BLOCK_KEYWORDS = { "block", "parry", "guard", "defend", "bloqueio", "defesa" }
+local DODGE_KEYWORDS = { "dodge", "dash", "evade", "roll", "esquiva", "desviar" }
+
+local remoteCache = { block = {}, dodge = {}, lastScan = -math.huge }
+
+local function scanRemotes(keywords)
+    local exact, partial = {}, {}
+
+    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+            local name = string.lower(obj.Name)
+
+            for _, kw in ipairs(keywords) do
+                if name == kw then
+                    exact[#exact + 1] = obj
+                    break
+                elseif string.find(name, kw, 1, true) then
+                    partial[#partial + 1] = obj
+                    break
+                end
+            end
+        end
+    end
+
+    local list = {}
+    for i = 1, math.min(#exact, 2) do
+        list[#list + 1] = exact[i]
+    end
+    for i = 1, math.min(#partial, 2) do
+        list[#list + 1] = partial[i]
+    end
+
+    return list
+end
+
+local function getRemotes(kind)
+    local now = os.clock()
+
+    if now - remoteCache.lastScan > 5 then
+        remoteCache.block = scanRemotes(BLOCK_KEYWORDS)
+        remoteCache.dodge = scanRemotes(DODGE_KEYWORDS)
+        remoteCache.lastScan = now
+    end
+
+    return remoteCache[kind]
+end
+
+local function fireRemotes(list)
+    local fired = false
+
+    for _, remote in ipairs(list) do
+        if remote:IsA("RemoteEvent") then
+            if pcall(function()
+                remote:FireServer()
+            end) then
+                fired = true
+            end
+        else
+            -- InvokeServer pode yield; roda em outra thread para nao travar a varredura.
+            task.spawn(function()
+                pcall(function()
+                    remote:InvokeServer()
+                end)
+            end)
+            fired = true
+        end
+    end
+
+    return fired
+end
+
+local function useTool(keywords)
+    local char, _, hum = getMyCharacter()
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if not char or not backpack or not hum then
+        return false
+    end
+
+    for _, tool in ipairs(backpack:GetChildren()) do
+        if tool:IsA("Tool") then
+            local name = string.lower(tool.Name)
+
+            for _, kw in ipairs(keywords) do
+                if string.find(name, kw, 1, true) then
+                    pcall(function()
+                        hum:EquipTool(tool)
+                    end)
+                    task.delay(0.1, function()
+                        pcall(function()
+                            tool:Activate()
+                        end)
+                    end)
+                    return true
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+local function sendKey(key, hold)
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, key, false, game)
+    end)
+
+    task.delay(hold or 0.05, function()
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(false, key, false, game)
+        end)
+    end)
+end
+
+--========================================================
+-- ACOES
+--========================================================
+
+local lastBlock = -math.huge
+local lastDodge = -math.huge
+
+local function isReady(last, cooldown)
+    return os.clock() - last >= cooldown
+end
+
+local function doBlock()
+    lastBlock = os.clock()
+
+    if fireRemotes(getRemotes("block")) then
+        return
+    end
+    if useTool(BLOCK_KEYWORDS) then
+        return
+    end
+
+    sendKey(Config.BlockKey, Config.BlockHold)
+end
+
+local function doDodge(threatRoot)
+    lastDodge = os.clock()
+
+    if fireRemotes(getRemotes("dodge")) then
+        return
+    end
+    if useTool(DODGE_KEYWORDS) then
+        return
+    end
+
+    local _, myRoot = getMyCharacter()
+    if not myRoot then
+        return
+    end
+
+    local away = myRoot.Position - threatRoot.Position
+    away = Vector3.new(away.X, 0, away.Z)
+
+    if away.Magnitude < 0.1 then
+        away = Vector3.new(1, 0, 0)
+    end
+
+    away = away.Unit
+    local side = Vector3.new(-away.Z, 0, away.X) * (math.random(0, 1) == 0 and -1 or 1)
+    local dir = (away + side).Unit
+
+    pcall(function()
+        myRoot.AssemblyLinearVelocity = Vector3.new(dir.X * Config.DodgeSpeed, 35, dir.Z * Config.DodgeSpeed)
+    end)
+
+    sendKey(Config.DodgeKey, 0.05)
+end
+
+local function roll(chance)
+    if chance >= 100 then
+        return true
+    end
+    if chance <= 0 then
+        return false
+    end
+
+    return math.random(1, 100) <= chance
+end
+
+--========================================================
+-- LOOP PRINCIPAL
+--========================================================
+
+task.spawn(function()
+    while true do
+        local ok, err = pcall(function()
+            if not State.AutoBlock and not State.AutoDodge then
+                return
+            end
+
+            local blockRange = Config.MaxRange * (State.AutoBlockDistance / 100)
+            local dodgeRange = Config.MaxRange * (State.AutoDodgeDistance / 100)
+            local scanRange = math.max(State.AutoBlock and blockRange or 0, State.AutoDodge and dodgeRange or 0)
+
+            if scanRange <= 0 then
+                return
+            end
+
+            local threats = getThreats(scanRange)
+            local threat = threats[1]
+            if not threat then
+                return
+            end
+
+            -- A chance e sorteada uma vez por tentativa (respeitando o cooldown),
+            -- para que 50% signifique bloquear/esquivar metade das tentativas.
+            if State.AutoBlock
+                and threat.distance <= blockRange
+                and isReady(lastBlock, Config.BlockCooldown)
+                and roll(State.AutoBlockChance)
+            then
+                doBlock()
+            end
+
+            if State.AutoDodge
+                and threat.distance <= dodgeRange
+                and isReady(lastDodge, Config.DodgeCooldown)
+                and roll(State.AutoDodgeChance)
+            then
+                doDodge(threat.root)
+            end
+        end)
+
+        if not ok then
+            warn("[Vsync] " .. tostring(err))
+        end
+
+        task.wait(Config.ScanInterval)
+    end
+end)
+
+--========================================================
+-- FINALIZACAO
+--========================================================
+
+Lib:BuildSettingsTab(Window)
+Lib:CreateWatermark()
+Lib:CreateKeybindList()
+
+Lib:Notify({
+    Title = "Vsync",
+    Text = "Combat carregado: Auto Block e Auto Dodge.",
+    Type = "success",
+    Duration = 4,
+})
